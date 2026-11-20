@@ -152,6 +152,7 @@ IP: 203.0.113.7
 | `spaceguard_torrent_events_total{node,user,inbound,ip,via}` | срабатывания по пользователю (`via=xray\|ufw`) |
 | `spaceguard_torrent_last_event_seconds{...}` | время последнего срабатывания |
 | `spaceguard_torrent_detail_total{node,user,kind,tracker,info_hash}` | что именно (`kind=dht\|tracker\|peer`) |
+| `spaceguard_torrent_target_total{node,user,kind,proto,dst,port,host}` | куда шёл трафик: адрес назначения, порт и домен `host` (Host трекера или домен из access-лога Xray), если известен |
 | `spaceguard_torrent_unattributed_total{node,sig}` | дропы, для которых пользователь не найден |
 | `spaceguard_torrent_watch_up{node}` | 1 — агент читает access-лог |
 

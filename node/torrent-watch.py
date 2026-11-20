@@ -27,6 +27,10 @@ Access-лог Xray ищется по шаблонам TORRENT_WATCH_GLOB (чер
   spaceguard_torrent_watch_up{node}                                1 — лог найден и читается
   spaceguard_torrent_detail_total{node,user,kind,tracker,info_hash}        что именно (user="-" —
   spaceguard_torrent_detail_last_seconds{node,user,kind,tracker,info_hash}  не определён); ≤ DETAILS_MAX рядов
+  spaceguard_torrent_target_total{node,user,kind,proto,dst,port,host}      куда: адрес назначения (dst),
+  spaceguard_torrent_target_last_seconds{node,user,kind,proto,dst,port,host}  порт и домен host, если он
+                                                                           известен (Host трекера или
+                                                                           домен из access-лога Xray); ≤ TARGETS_MAX рядов
 
 Куда идут алерты (можно оба способа сразу):
   - Prometheus: метрики выше читает ваш алертер (Alertmanager, свой бот);
@@ -74,6 +78,7 @@ TG_API = os.environ.get("TORRENT_WATCH_TG_API", "https://api.telegram.org").rstr
 TG_COOLDOWN = int(os.environ.get("TORRENT_WATCH_TG_COOLDOWN", "3600"))
 DETAILS_TTL = 6 * 3600
 DETAILS_MAX = 300
+TARGETS_MAX = 300
 SIG_KIND = {"bt": "peer", "announce": "dht", "getpeers": "dht", "findnode": "dht",
             "infohash": "tracker", "peerid": "tracker"}
 _HOST_RE = re.compile(rb"\r\nHost:\s*([A-Za-z0-9.\-]{1,100})", re.I)
@@ -111,6 +116,16 @@ def parse_accept(line: str):
         return None
     client, proto, dst, port, inbound, outbound, user = m.groups()
     return client.strip("[]"), proto, dst.strip("[]"), port, inbound, outbound, user or "-"
+
+
+def is_ip(value: str) -> bool:
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(fam, value)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def parse_line(line: str):
@@ -241,7 +256,7 @@ def _esc(value: str) -> str:
 
 
 def render(node: str, series: dict, up: bool, unattributed: dict | None = None,
-           details: dict | None = None) -> str:
+           details: dict | None = None, targets: dict | None = None) -> str:
     n = _esc(node)
     out = ["# HELP spaceguard_torrent_events_total Torrent hits attributed to a user (via=xray|ufw).",
            "# TYPE spaceguard_torrent_events_total counter"]
@@ -267,6 +282,15 @@ def render(node: str, series: dict, up: bool, unattributed: dict | None = None,
         out.append(f"spaceguard_torrent_detail_total{{{labels}}} {count}")
         dlast.append(f"spaceguard_torrent_detail_last_seconds{{{labels}}} {int(ts)}")
     out += dlast
+    out += ["# HELP spaceguard_torrent_target_total Torrent hits by destination (dst, port, domain if known).",
+            "# TYPE spaceguard_torrent_target_total counter"]
+    tlast = ["# TYPE spaceguard_torrent_target_last_seconds gauge"]
+    for (user, kind, proto, dst, port, host), (count, ts) in sorted((targets or {}).items()):
+        labels = (f'node="{n}",user="{_esc(user)}",kind="{_esc(kind)}",proto="{_esc(proto)}",'
+                  f'dst="{_esc(dst)}",port="{_esc(port)}",host="{_esc(host)}"')
+        out.append(f"spaceguard_torrent_target_total{{{labels}}} {count}")
+        tlast.append(f"spaceguard_torrent_target_last_seconds{{{labels}}} {int(ts)}")
+    out += tlast
     out += ["# TYPE spaceguard_torrent_watch_up gauge",
             f'spaceguard_torrent_watch_up{{node="{n}"}} {1 if up else 0}']
     return "\n".join(out) + "\n"
@@ -346,6 +370,7 @@ class Watch:
         self.pending: list[tuple] = []                       # (key, sig, ts, detail)
         self.unattributed: dict[str, int] = {}
         self.details: OrderedDict[tuple, list] = OrderedDict()  # (user, kind, tracker, hash) -> [n, ts]
+        self.targets: OrderedDict[tuple, list] = OrderedDict()  # (user, kind, proto, dst, port, host) -> [n, ts]
 
     def hit(self, user, inbound, ip, via, now):
         item = self.series.setdefault((user, inbound, ip, via), [0, now])
@@ -361,6 +386,15 @@ class Watch:
         while len(self.details) > DETAILS_MAX:
             self.details.popitem(last=False)
 
+    def target(self, user, kind, proto, dst, port, host, now):
+        key = (user, kind, proto, dst, str(port), host)
+        item = self.targets.setdefault(key, [0, now])
+        item[0] += 1
+        item[1] = now
+        self.targets.move_to_end(key)
+        while len(self.targets) > TARGETS_MAX:
+            self.targets.popitem(last=False)
+
     def access_line(self, line: str, now: float) -> None:
         a = parse_accept(line)
         if not a:
@@ -369,6 +403,7 @@ class Watch:
         if outbound == TAG:
             self.hit(user, inbound, client, "xray", now)
             self.detail(user, ("peer", "", ""), now)
+            self.target(user, "peer", proto, dst, port, "" if is_ip(dst) else dst, now)
             return
         key = f"{proto}|{dst}|{port}"
         self.index[key] = (user, inbound, client, now)
@@ -388,12 +423,21 @@ class Watch:
                 user, inbound, client, _ = found
                 self.hit(user, inbound, client, "ufw", now)
                 self.detail(user, detail, now)
+                self.target(user, detail[0], *self._split(key), detail[1] if len(detail) > 1 else "", now)
             elif now - ts < PENDING_TTL:
                 keep.append((key, sig, ts, detail))
             else:
                 self.unattributed[sig] = self.unattributed.get(sig, 0) + 1
                 self.detail("-", detail, now)
+                self.target("-", detail[0], *self._split(key), detail[1] if len(detail) > 1 else "", now)
         self.pending = keep
+
+    @staticmethod
+    def _split(key: str) -> tuple[str, str, str]:
+        """"proto|dst|port" → (proto, dst, port); dst может содержать «|» только теоретически."""
+        proto, rest = key.split("|", 1)
+        dst, port = rest.rsplit("|", 1)
+        return proto, dst, port
 
     def expire(self, now: float) -> None:
         while self.index:
@@ -405,6 +449,8 @@ class Watch:
             del self.series[key]
         for key in [k for k, (_, ts) in self.details.items() if now - ts > DETAILS_TTL]:
             del self.details[key]
+        for key in [k for k, (_, ts) in self.targets.items() if now - ts > DETAILS_TTL]:
+            del self.targets[key]
 
 
 # ------------------------------------------------------------------ Telegram (необязательно)
@@ -539,7 +585,7 @@ def main() -> None:
         if now - last_flush >= FLUSH_EVERY:
             w.expire(now)
             try:
-                write_atomic(OUT, render(node, w.series, follower is not None, w.unattributed, w.details))
+                write_atomic(OUT, render(node, w.series, follower is not None, w.unattributed, w.details, w.targets))
             except OSError:
                 pass
             if notifier is not None:
