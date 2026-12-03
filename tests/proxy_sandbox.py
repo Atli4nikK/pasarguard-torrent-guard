@@ -3,7 +3,7 @@
 Только одноразовый Docker, без конфигов/ключей production и без агента/алертов.
 BLOCKED подтверждается маршрутом TORRENT либо счётчиком DROP, не одним timeout.
 По умолчанию network none и локальный DNS. --real-dns требует Docker bridge и
-проверяет настоящий UDP DNS 8.8.8.8. Firewall ограничен UID тестового сервера.
+проверяет настоящий UDP DNS 8.8.8.8; firewall ограничен UID тестового сервера.
 """
 import argparse
 import json
