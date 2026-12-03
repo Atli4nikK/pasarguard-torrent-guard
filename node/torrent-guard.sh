@@ -122,7 +122,7 @@ legacy_drops() {
   if ufw_active; then chain=ufw-before-output; fi
   iptables -S "$chain" 2>/dev/null | awk '
     /-m string/ && /-j DROP/ {drops++}
-    /-m string/ && /-j NFLOG/ && /--nflog-prefix "?sg-tg:/ {logs++}
+    /-m string/ && /-j NFLOG/ && /--nflog-prefix[[:space:]]+"?sg-tg:/ {logs++}
     END {print (drops < logs ? drops : logs)+0}' || true
 }
 

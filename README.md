@@ -138,6 +138,32 @@ bash torrent-guard.sh check       # PASS/WARN/FAIL по каждому слою
 bash torrent-guard.sh uninstall   # убирает правила и агент; backup остаются
 ```
 
+## Remnawave
+
+Firewall и агент не зависят от API PasarGuard. Их можно использовать на Remnawave
+с Xray и `network_mode: host`, как в [официальной инструкции Node](https://docs.rw/install/remnawave-node/).
+Однако полный сценарий на живом Remnawave пока не проверен: это ручное подключение,
+а не готовая интеграция панели.
+
+- `panel/torrent_guard_core.py` работает только с PasarGuard. В Remnawave правила
+  blackhole/routing для `protocol: ["bittorrent"]`, sniffing и access-log надо
+  добавить в Config Profile средствами Remnawave, сохранив собственные правила.
+- Установить слой ноды обычной командой `node/torrent-guard.sh install --node ИМЯ`.
+  Для журнала по примеру Remnawave указать в `/etc/torrent-guard/watch.env`:
+  `TORRENT_WATCH_GLOB=/var/log/remnanode/access.log`, затем перезапустить только
+  `torrent-guard-watch`. Каталог лога должен быть доступен на хосте через bind mount.
+  Сохранить настроенную ротацию; проверить метрики и распознавание email
+  пользователя в настоящем access-логе. Shell-команда `check` пока ищет лог в
+  стандартных каталогах PasarGuard и для своего пути может выдать WARN;
+  фактическое чтение проверять по свежей метрике `spaceguard_torrent_watch_up = 1`.
+- Для IPv4 используется OUTPUT на хосте. Docker bridge, удалённый egress и IPv6
+  этим вариантом не покрыты. Автоматического изменения Remnawave API здесь нет.
+
+Модуль не расширяет обработчик `protocol: ["bittorrent"]` в Xray. Дополнительные
+DHT/UDP-tracker проверки выполняет firewall; атрибуция пользователя зависит от
+access-лога. Это отличается от патча ядра и не гарантирует блокировку любого
+зашифрованного или замаскированного BitTorrent-трафика.
+
 ## Пример алерта
 
 ```
