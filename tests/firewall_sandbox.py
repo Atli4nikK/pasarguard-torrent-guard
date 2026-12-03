@@ -37,6 +37,8 @@ def bencode(value):
         return str(len(value)).encode() + b":" + value
     if isinstance(value, int):
         return b"i" + str(value).encode() + b"e"
+    if isinstance(value, list):
+        return b"l" + b"".join(bencode(v) for v in value) + b"e"
     return b"d" + b"".join(bencode(k) + bencode(v) for k, v in value.items()) + b"e"
 
 
@@ -110,7 +112,7 @@ def main():
         command("bash", module, "install", "--no-agent")
         assert command("iptables", "-S", "FOREIGN_TEST") == foreign
     assert command("iptables", "-S", "OUTPUT").count("-j TORRENT_GUARD") == 1
-    assert len(counters()) == 8
+    assert len(counters()) == 15
     # Отказ зависимостей при перезагрузке не очищает уже работающую цепочку.
     saved = command("iptables", "-S", "TORRENT_GUARD")
     with tempfile.TemporaryDirectory() as td:
@@ -164,8 +166,43 @@ def main():
     check(bencode({b"a": {b"id": b"N" * 20}, b"q": b"ping", b"t": b"a", b"y": b"q"}), "tcp", None)
     check(connect, "tcp", None)
     check(connect, "udp", None, fragment=1)
+    for query, key, extra in [
+        (b"get", "dhtget", {b"target": b"T" * 20}),
+        (b"put", "dhtput", {b"token": b"token", b"v": b"value"}),
+        (b"sample_infohashes", "dhtsample", {b"target": b"T" * 20}),
+    ]:
+        message = {b"a": {b"id": b"N" * 20, **extra}, b"q": query, b"t": b"aa", b"y": b"q"}
+        check(bencode(message), "udp", key)
+        check(bencode(message), "udp", key, options=b"\x01" * 40)
+        # Нужные признаки после первых 300 байт: допустимое дополнительное поле.
+        check(bencode({b"padding": b"x" * 500, **message}), "udp", key)
+        check(bencode({b"a": {b"id": b"N" * 20}, b"q": query, b"t": b"aa", b"y": b"q"}), "udp", None)
+        check(bencode(message), "tcp", None)
+    response = {b"r": {b"id": b"N" * 20, b"nodes": b""}, b"t": b"aa", b"y": b"r"}
+    check(bencode(response), "udp", "dhtreply")
+    check(bencode({b"y": b"r", b"t": b"aa", b"r": {b"id": b"N" * 20}}), "udp", "dhtreply")
+    check(bencode({b"r": {b"other": b"x"}, b"t": b"aa", b"y": b"r"}), "udp", None)
+    check(bencode(response), "udp", None, fragment=1)
+    for extension, suffix, key in [(0, b"", "utpdata"), (2, b"\x00\x08" + b"\x00" * 8, "utpext")]:
+        header = bytes([0x01, extension]) + b"\x12\x34" + b"\x00" * 16
+        data = header + suffix + handshake
+        check(data, "udp", key)
+        check(data, "udp", key, options=b"\x01" * 40)
+        check(data, "udp", None, fragment=1)
+        check(data[:len(header)+len(suffix)+19], "udp", None)
+        check(bytes([0x11]) + data[1:], "udp", None)
+        check(header + suffix + b"x" + handshake, "udp", None)
+        check(header + suffix + b"\x13BitTorrent protocoX", "udp", None)
+    check(b"\x01\x02\x12\x34" + b"\x00" * 16 + b"\x00\x07" + b"\x00" * 8 + handshake, "udp", None)
+    lsd = b"BT-SEARCH * HTTP/1.1\r\nHost: 127.0.0.1:6771\r\nPort: 6881\r\nInfohash: " + b"A" * 40 + b"\r\n\r\n"
+    check(lsd, "udp", "lsd")
+    check(lsd, "udp", "lsd", options=b"\x01" * 4)
+    check(lsd.replace(b"Port: ", b"Other: "), "udp", None)
+    check(b"prefix" + lsd, "udp", None)
+    check(lsd, "tcp", None)
+    check(b"M-SEARCH * HTTP/1.1\r\nHost: 127.0.0.1:1900\r\nST: ssdp:all\r\n\r\n", "udp", None)
     assert command("iptables", "-S", "FOREIGN_TEST") == foreign
-    print(json.dumps({"passed": True, "packet_cases": cases, "rules": 8,
+    print(json.dumps({"passed": True, "packet_cases": cases, "rules": 15,
                       "idempotent_install": True, "foreign_rules_preserved": True,
                       "failed_reload_preserves_chain": True}))
 

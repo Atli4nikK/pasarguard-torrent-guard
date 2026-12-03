@@ -267,13 +267,20 @@ IP: 203.0.113.7
 
 ## Расширенные правила (2026-12-03)
 
-Восемь проверок, перед каждым DROP — ограниченный NFLOG:
+Пятнадцать проверок, перед каждым DROP — ограниченный NFLOG:
 
 - BitTorrent TCP: бинарный префикс `0x13` + `BitTorrent protocol`, а не эти слова
   в произвольной странице.
-- DHT UDP: `ping`, `find_node`, `get_peers`, `announce_peer`. Проверяются начало
+- DHT UDP: `ping`, `find_node`, `get_peers`, `announce_peer`, `get`, `put`,
+  `sample_infohashes` и ответы `y=r` с node id. Проверяются начало
   словаря в UDP payload, bencode-поля query/type/id/transaction и обязательные
-  маркеры аргументов метода. Это сигнатурная проверка, не полный bencode-parser.
+  маркеры аргументов метода. Окно поиска — первые 2048 байт IP-пакета, вместо 300.
+  Это сигнатурная проверка, не полный bencode-parser.
+- uTP DATA: версия 1, бинарный BitTorrent handshake строго в начале данных.
+  Поддержаны заголовок без extensions и одна extension bits длиной 8 байт.
+  Другие цепочки extensions не разбираются. Смещения учитывают IPv4 options.
+- LSD: UDP начинается с `BT-S`, содержит `BT-SEARCH * HTTP/1.1` и поля
+  `Host`, `Port`, `Infohash`. Значения полей полностью не валидируются.
 - HTTP-трекеры: прежние сигнатуры `info_hash=` и `peer_id=`, теперь только TCP.
   Эта эвристика может совпасть с другим plaintext HTTP-запросом; она не доказывает
   скачивание. TLS она не расшифровывает.
@@ -297,27 +304,27 @@ IP: 203.0.113.7
 jump OUTPUT и собственную цепочку, как делает `uninstall`.
 Для ufw остаётся адресный backup `before.rules` и восстановление с `ufw reload`.
 
-Старый профиль из шести сигнатур отображается в `check` как WARN `legacy`,
+Старые профили из шести или восьми проверок отображаются в `check` как WARN `legacy`,
 частично применённый новый — как FAIL. Это позволяет проверить ноду до обновления.
 
+Пробелы относительно парсера форка остаются: DHT errors, полностью кодированные
+HTTP-параметры, произвольные uTP extensions, поля за пределами окна, сборка
+TCP-потока и IPv6. Нельзя считать совпадение сигнатур полной проверкой протокола
+или доказательством скачивания. Новые правила не расшифровывают MSE/HTTPS.
+
 ## Проверки разработки
-
-Unit-тесты основного проекта:
-
-```bash
-python -m pytest -q tests/test_torrent_firewall.py tests/test_modules_torrent_guard.py tests/test_torrent_alert.py
-```
 
 Проверка настоящего iptables пакетами — только в отдельном контейнере:
 
 ```bash
-docker build -f modules/torrent-guard/tests/Dockerfile -t torrent-guard-test modules/torrent-guard
+docker build -f tests/Dockerfile -t torrent-guard-test .
 docker run --rm --network none --cap-add NET_ADMIN torrent-guard-test
 ```
 
 Сценарий отказывается запускаться вне контейнера с единственным интерфейсом `lo`.
 Он не запускает агент/алерты, не использует настройки реальных нод. Проверены
-39 случаев: connect с IPv4 options, DHT с разным порядком полей, HTTP/BitTorrent,
+79 случаев: connect с IPv4 options, DHT с разным порядком полей и полями после
+300 байт, новые запросы/ответы, uTP DATA с двумя видами заголовка, LSD, HTTP/BitTorrent,
 обрезанные/неподходящие заголовки, STUN/TURN/DTLS/RTP/QUIC/DNS-подобные пакеты,
 не первые фрагменты, повторная установка и сохранность чужой цепочки. Отказ
 зависимостей не очищает уже работающую цепочку. Это не замена тесту полноценных
