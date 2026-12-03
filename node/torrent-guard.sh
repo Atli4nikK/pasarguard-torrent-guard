@@ -40,15 +40,18 @@ CHAIN=TORRENT_GUARD
 PROM_DIR=/var/lib/prometheus/node-exporter
 PROM_FILE=$PROM_DIR/spaceguard_torrent.prom
 
-# Подписи в первых 300 байтах исходящего пакета. Ключ (sg-tg:<key>) по ним агент понимает,
+# TCP-подписи в первых 300 байтах, DHT/LSD — 2048. Ключ (sg-tg:<key>) по ним агент понимает,
 # что именно поймано (DHT, трекер, рукопожатие).
-TORRENT_SIGNATURES=("|13426974546f7272656e742070726f746f636f6c|" "1:q13:announce_peer" "1:q9:get_peers" "1:q9:find_node" "1:q4:ping" "info_hash=" "peer_id=")
-TORRENT_SIG_KEYS=(bt announce getpeers findnode ping infohash peerid)
+TORRENT_SIGNATURES=("|13426974546f7272656e742070726f746f636f6c|" "1:q13:announce_peer" "1:q9:get_peers" "1:q9:find_node" "1:q4:ping" "info_hash=" "peer_id=" "1:q3:get" "1:q3:put" "1:q17:sample_infohashes" "1:rd" "BT-SEARCH * HTTP/1.1")
+TORRENT_SIG_KEYS=(bt announce getpeers findnode ping infohash peerid dhtget dhtput dhtsample dhtreply lsd)
 # IPv4: IHL вычисляется из пакета; не читаем payload не первых фрагментов.
 TORRENT_DHT_U32="4&0x1FFF=0&&0>>22&0x3C@8>>24=0x64"
 # BEP 15: UDP длиной >=24 (заголовок+16), magic, action=connect и полный transaction_id.
 TORRENT_UDP_CONNECT_U32="4&0x1FFF=0&&0>>22&0x3C@4>>16=24:65535&&0>>22&0x3C@8=0x417&&0>>22&0x3C@12=0x27101980&&0>>22&0x3C@16=0&&0>>22&0x3C@20=0:0xFFFFFFFF"
-TORRENT_RULE_COUNT=$((${#TORRENT_SIGNATURES[@]} + 1))
+# uTP DATA: без extensions либо одна extension bits (8 bytes); handshake строго в начале данных.
+TORRENT_UTP_U32="4&0x1FFF=0&&0>>22&0x3C@4>>16=48:65535&&0>>22&0x3C@8>>16=0x0100&&0>>22&0x3C@28=0x13426974&&0>>22&0x3C@32=0x546F7272&&0>>22&0x3C@36=0x656E7420&&0>>22&0x3C@40=0x70726F74&&0>>22&0x3C@44=0x6F636F6C"
+TORRENT_UTP_EXT_U32="4&0x1FFF=0&&0>>22&0x3C@4>>16=58:65535&&0>>22&0x3C@8>>16=0x0102&&0>>22&0x3C@28>>16=8&&0>>22&0x3C@38=0x13426974&&0>>22&0x3C@42=0x546F7272&&0>>22&0x3C@46=0x656E7420&&0>>22&0x3C@50=0x70726F74&&0>>22&0x3C@54=0x6F636F6C"
+TORRENT_RULE_COUNT=$((${#TORRENT_SIGNATURES[@]} + 3))
 NFLOG_GROUP=7  # = TORRENT_WATCH_NFLOG_GROUP агента
 BEGIN_MARK="# BEGIN torrent-guard module"
 END_MARK="# END torrent-guard"
@@ -79,22 +82,34 @@ ufw_active() { command -v ufw >/dev/null && ufw status 2>/dev/null | head -1 | g
 # Один matcher используется для NFLOG и DROP: логирование ограничено, блокировка — нет.
 torrent_guard_rules_for() { # CHAIN NFLOG_GROUP
   local chain=$1 group=$2 i s k m
-  for i in "${!TORRENT_SIGNATURES[@]}" udpconnect; do
-    if [[ "$i" == udpconnect ]]; then
-      k=udpconnect
-      m="-p udp -m u32 --u32 \"$TORRENT_UDP_CONNECT_U32\""
+  for i in "${!TORRENT_SIGNATURES[@]}" udpconnect utpdata utpext; do
+    if [[ "$i" == udpconnect || "$i" == utpdata || "$i" == utpext ]]; then
+      k=$i
+      case "$i" in
+        udpconnect) s=$TORRENT_UDP_CONNECT_U32 ;;
+        utpdata) s=$TORRENT_UTP_U32 ;;
+        utpext) s=$TORRENT_UTP_EXT_U32 ;;
+      esac
+      m="-p udp -m u32 --u32 \"$s\""
     else
       s=${TORRENT_SIGNATURES[$i]}; k=${TORRENT_SIG_KEYS[$i]}
       case "$k" in
         bt) m="-p tcp -m string --algo kmp --from 0 --to 300 --hex-string \"$s\"" ;;
-        announce|getpeers|findnode|ping)
-          m="-p udp -m u32 --u32 \"$TORRENT_DHT_U32\" -m string --algo kmp --from 28 --to 300 --string \"$s\""
-          m+=" -m string --algo kmp --from 28 --to 300 --string \"1:y1:q\" -m string --algo kmp --from 28 --to 300 --string \"2:id20:\""
-          m+=" -m string --algo kmp --from 28 --to 300 --string \"1:t\""
+        announce|getpeers|findnode|ping|dhtget|dhtput|dhtsample|dhtreply)
+          m="-p udp -m u32 --u32 \"$TORRENT_DHT_U32\" -m string --algo kmp --from 28 --to 2048 --string \"$s\""
+          local message_type=q
+          [[ "$k" == dhtreply ]] && message_type=r
+          m+=" -m string --algo kmp --from 28 --to 2048 --string \"1:y1:$message_type\" -m string --algo kmp --from 28 --to 2048 --string \"2:id20:\""
+          m+=" -m string --algo kmp --from 28 --to 2048 --string \"1:t\""
           case "$k" in
-            announce|getpeers) m+=" -m string --algo kmp --from 28 --to 300 --string \"9:info_hash20:\"" ;;
-            findnode) m+=" -m string --algo kmp --from 28 --to 300 --string \"6:target20:\"" ;;
+            announce|getpeers) m+=" -m string --algo kmp --from 28 --to 2048 --string \"9:info_hash20:\"" ;;
+            findnode|dhtget|dhtsample) m+=" -m string --algo kmp --from 28 --to 2048 --string \"6:target20:\"" ;;
+            dhtput) m+=" -m string --algo kmp --from 28 --to 2048 --string \"5:token\" -m string --algo kmp --from 28 --to 2048 --string \"1:v\"" ;;
           esac
+          ;;
+        lsd)
+          m="-p udp -m u32 --u32 \"4&0x1FFF=0&&0>>22&0x3C@8=0x42542D53\" -m string --algo kmp --from 28 --to 2048 --string \"$s\""
+          m+=" -m string --algo kmp --from 28 --to 2048 --string \"Host: \" -m string --algo kmp --from 28 --to 2048 --string \"Port: \" -m string --algo kmp --from 28 --to 2048 --string \"Infohash: \""
           ;;
         *) m="-p tcp -m string --algo kmp --from 0 --to 300 --string \"$s\"" ;;
       esac
@@ -114,6 +129,12 @@ live_drops() {
   local chain=$CHAIN
   if ufw_active; then chain=ufw-before-output; fi
   iptables -S "$chain" 2>/dev/null | grep -E -- '--comment "?sg-tg:' | grep -c -- '-j DROP' || true
+}
+
+previous_drops() {
+  local chain=$CHAIN
+  if ufw_active; then chain=ufw-before-output; fi
+  iptables -S "$chain" 2>/dev/null | grep -E -- '--comment "?sg-tg:(bt|announce|getpeers|findnode|ping|infohash|peerid|udpconnect)"? ' | grep -c -- '-j DROP' || true
 }
 
 # Старый комплект из шести сигнатур ещё защищает ноду, но требует обновления.
@@ -314,7 +335,7 @@ run_check() {
   local n; n=$(live_drops)
   if (( n >= TORRENT_RULE_COUNT )); then
     pass "файрвол (слой 3)" "$n правил DROP"
-  elif (( n == 0 && $(legacy_drops) >= 6 )); then
+  elif (( n == 8 && $(previous_drops) == 8 || n == 0 && $(legacy_drops) >= 6 )); then
     warn "файрвол (слой 3)" "legacy: старые сигнатуры, запустите install для обновления"
   else
     fail "файрвол (слой 3)" "правил DROP: $n — запустите install"

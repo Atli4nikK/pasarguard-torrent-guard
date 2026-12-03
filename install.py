@@ -102,7 +102,7 @@ for attempt in range(40):
 else:raise RuntimeError('Агент не читает access-log Xray')
 assert subprocess.run(['systemctl','is-active','--quiet','torrent-guard-watch']).returncode==0
 rules=subprocess.check_output(['iptables-save','-t','filter'],text=True)
-assert len(re.findall(r'^-A (?:TORRENT_GUARD|ufw-before-output) .*--comment "?sg-tg:[^\n]* -j DROP$',rules,re.M))==8
+assert len(re.findall(r'^-A (?:TORRENT_GUARD|ufw-before-output) .*--comment "?sg-tg:[^\n]* -j DROP$',rules,re.M))==p['rule_count']
 print(json.dumps({'healthy':True}))
 '''
 
@@ -128,6 +128,9 @@ def run_install(pg, nodes, plans, targets, transport=ssh, sleep=time.sleep):
     """Проверка всего набора → агенты → core; при неудаче PUT восстановить свои core."""
     files = {name: base64.b64encode((HERE / 'node' / name).read_bytes()).decode()
              for name in ('torrent-guard.sh', 'torrent-watch.py', 'watch.env.example')}
+    rendered = subprocess.check_output(['bash', str(HERE / 'node/torrent-guard.sh'), 'rules'], text=True)
+    rule_count = sum(line.endswith(' -j DROP') for line in rendered.splitlines())
+    assert rule_count > 0
     for node in nodes:
         target, port = targets[node['id']]
         transport(target, port, PREFLIGHT, {'api_key': node['api_key'], 'files': files})
@@ -159,7 +162,7 @@ def run_install(pg, nodes, plans, targets, transport=ssh, sleep=time.sleep):
             sleep(3)
         for node in nodes:
             target, port = targets[node['id']]
-            transport(target, port, HEALTH, {})
+            transport(target, port, HEALTH, {'rule_count': rule_count})
     except BaseException:
         for original in reversed(applied):
             try:
