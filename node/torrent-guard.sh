@@ -4,6 +4,7 @@
 #   bash torrent-guard.sh install   [--node NAME] [--tg-token TOKEN --tg-chat CHAT_ID] [--tg-api URL]
 #                                   [--no-firewall] [--no-agent]
 #   bash torrent-guard.sh check
+#   bash torrent-guard.sh rules     # вывести правила без root и без применения
 #   bash torrent-guard.sh uninstall
 #
 # Запускать на ноде от root, рядом должен лежать torrent-watch.py (вся папка node/ модуля).
@@ -24,8 +25,8 @@
 #                   восстанавливается после перезагрузки unit-ом torrent-guard-firewall.
 # Только IPv4. Чужие правила не трогаются.
 #
-# Требования: Debian/Ubuntu, root, python3 ≥ 3.8, iptables с модулями string/hashlimit/NFLOG
-# (есть в стандартном ядре). node exporter не обязателен.
+# Требования: Debian/Ubuntu, root, python3 ≥ 3.8, iptables с модулями string/u32/comment/hashlimit/NFLOG
+# (наличие проверяется до применения). node exporter не обязателен.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -41,15 +42,19 @@ PROM_FILE=$PROM_DIR/spaceguard_torrent.prom
 
 # Подписи в первых 300 байтах исходящего пакета. Ключ (sg-tg:<key>) по ним агент понимает,
 # что именно поймано (DHT, трекер, рукопожатие).
-TORRENT_SIGNATURES=("BitTorrent protocol" "announce_peer" "get_peers" "find_node" "info_hash=" "peer_id=")
-TORRENT_SIG_KEYS=(bt announce getpeers findnode infohash peerid)  # для LOG-префикса sg-tg:<key>
+TORRENT_SIGNATURES=("|13426974546f7272656e742070726f746f636f6c|" "1:q13:announce_peer" "1:q9:get_peers" "1:q9:find_node" "1:q4:ping" "info_hash=" "peer_id=")
+TORRENT_SIG_KEYS=(bt announce getpeers findnode ping infohash peerid)
+# IPv4: IHL вычисляется из пакета; не читаем payload не первых фрагментов.
+TORRENT_DHT_U32="4&0x1FFF=0&&0>>22&0x3C@8>>24=0x64"
+# BEP 15: UDP длиной >=24 (заголовок+16), magic, action=connect и полный transaction_id.
+TORRENT_UDP_CONNECT_U32="4&0x1FFF=0&&0>>22&0x3C@4>>16=24:65535&&0>>22&0x3C@8=0x417&&0>>22&0x3C@12=0x27101980&&0>>22&0x3C@16=0&&0>>22&0x3C@20=0:0xFFFFFFFF"
+TORRENT_RULE_COUNT=$((${#TORRENT_SIGNATURES[@]} + 1))
 NFLOG_GROUP=7  # = TORRENT_WATCH_NFLOG_GROUP агента
 BEGIN_MARK="# BEGIN torrent-guard module"
 END_MARK="# END torrent-guard"
 
 log() { printf '\n== %s\n' "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
-[[ "${EUID:-$(id -u)}" -eq 0 ]] || die "запускать от root"
 
 MODE="${1:-}"; shift || true
 NODE="" TG_TOKEN="" TG_CHAT="" TG_API="" FIREWALL=1 AGENT=1
@@ -71,20 +76,55 @@ ufw_active() { command -v ufw >/dev/null && ufw status 2>/dev/null | head -1 | g
 
 # Правила для одной цепочки: перед каждым DROP — NFLOG (агенту: кто, куда, что за торрент).
 # hashlimit: не больше 1 копии на dst:port в минуту и 120/мин на подпись — без потока событий.
-rules_for() { # rules_for CHAIN
-  local i s k m
-  for i in "${!TORRENT_SIGNATURES[@]}"; do
-    s=${TORRENT_SIGNATURES[$i]}; k=${TORRENT_SIG_KEYS[$i]}
-    m="-m string --algo bm --from 0 --to 300 --string \"$s\""
-    printf -- '-A %s %s -m hashlimit --hashlimit-upto 1/min --hashlimit-burst 1 --hashlimit-mode dstip,dstport --hashlimit-name sgtg_%s -m limit --limit 120/min --limit-burst 120 -j NFLOG --nflog-group %s --nflog-prefix "sg-tg:%s" --nflog-size 1024\n' "$1" "$m" "$k" "$NFLOG_GROUP" "$k"
-    printf -- '-A %s %s -j DROP\n' "$1" "$m"
+# Один matcher используется для NFLOG и DROP: логирование ограничено, блокировка — нет.
+torrent_guard_rules_for() { # CHAIN NFLOG_GROUP
+  local chain=$1 group=$2 i s k m
+  for i in "${!TORRENT_SIGNATURES[@]}" udpconnect; do
+    if [[ "$i" == udpconnect ]]; then
+      k=udpconnect
+      m="-p udp -m u32 --u32 \"$TORRENT_UDP_CONNECT_U32\""
+    else
+      s=${TORRENT_SIGNATURES[$i]}; k=${TORRENT_SIG_KEYS[$i]}
+      case "$k" in
+        bt) m="-p tcp -m string --algo kmp --from 0 --to 300 --hex-string \"$s\"" ;;
+        announce|getpeers|findnode|ping)
+          m="-p udp -m u32 --u32 \"$TORRENT_DHT_U32\" -m string --algo kmp --from 28 --to 300 --string \"$s\""
+          m+=" -m string --algo kmp --from 28 --to 300 --string \"1:y1:q\" -m string --algo kmp --from 28 --to 300 --string \"2:id20:\""
+          m+=" -m string --algo kmp --from 28 --to 300 --string \"1:t\""
+          case "$k" in
+            announce|getpeers) m+=" -m string --algo kmp --from 28 --to 300 --string \"9:info_hash20:\"" ;;
+            findnode) m+=" -m string --algo kmp --from 28 --to 300 --string \"6:target20:\"" ;;
+          esac
+          ;;
+        *) m="-p tcp -m string --algo kmp --from 0 --to 300 --string \"$s\"" ;;
+      esac
+    fi
+    m+=" -m comment --comment \"sg-tg:$k\""
+    printf -- '-A %s %s -m hashlimit --hashlimit-upto 1/min --hashlimit-burst 1 --hashlimit-mode dstip,dstport --hashlimit-name sgtg_%s -m limit --limit 120/min --limit-burst 120 -j NFLOG --nflog-group %s --nflog-prefix "sg-tg:%s" --nflog-size 1024\n' "$chain" "$m" "$k" "$group" "$k"
+    printf -- '-A %s %s -j DROP\n' "$chain" "$m"
   done
 }
+
+rules_for() { torrent_guard_rules_for "$1" "$NFLOG_GROUP"; }
 
 # access-лог Xray: каталог данных pg-node или /tmp внутри контейнера (как пишет модуль)
 find_access_log() { ls /var/lib/*/xray-access.log /proc/[0-9]*/root/tmp/xray-access.log 2>/dev/null | head -1; }
 
-live_drops() { iptables -S 2>/dev/null | grep -- '-m string' | grep -c -- '-j DROP' || true; }
+live_drops() {
+  local chain=$CHAIN
+  if ufw_active; then chain=ufw-before-output; fi
+  iptables -S "$chain" 2>/dev/null | grep -E -- '--comment "?sg-tg:' | grep -c -- '-j DROP' || true
+}
+
+# Старый комплект из шести сигнатур ещё защищает ноду, но требует обновления.
+legacy_drops() {
+  local chain=$CHAIN
+  if ufw_active; then chain=ufw-before-output; fi
+  iptables -S "$chain" 2>/dev/null | awk '
+    /-m string/ && /-j DROP/ {drops++}
+    /-m string/ && /-j NFLOG/ && /--nflog-prefix "?sg-tg:/ {logs++}
+    END {print (drops < logs ? drops : logs)+0}' || true
+}
 
 # ------------------------------------------------------------------ слой 3: ufw
 
@@ -98,7 +138,7 @@ fw_ufw_install() {
     index($0, ENVIRON["B"]) == 1 {on=1}
     on {print}
     on && index($0, ENVIRON["E"]) == 1 {on=0}' "$f")
-  if [[ "$cur" == "$want" ]] && (( $(live_drops) >= ${#TORRENT_SIGNATURES[@]} )); then
+  if [[ "$cur" == "$want" ]] && (( $(live_drops) >= TORRENT_RULE_COUNT )); then
     echo "ufw: уже применено"; return
   fi
   install -d -m 700 "$BACKUPS"
@@ -141,13 +181,38 @@ fw_ufw_remove() {
 # ------------------------------------------------------------------ слой 3: iptables без ufw
 
 fw_chain_install() {
+  local rules bak
+  rules=$(printf '*filter\n:%s - [0:0]\n-F %s\n' "$CHAIN" "$CHAIN"; rules_for "$CHAIN"; echo COMMIT)
+  # Проверка до записи файлов и изменения цепочки, в том числе наличия xt_u32.
+  if ! printf '%s\n' "$rules" | iptables-restore --test --noflush; then
+    die "правила не проходят iptables-restore --test (файрвол и файлы не изменены)"
+  fi
+  bak="$BACKUPS/firewall.$(date +%Y%m%d-%H%M%S)-$$"
+  install -d -m 700 "$bak"
+  # Сохраняем только свою цепочку: откат не должен перетирать чужой filter table.
+  if iptables -S "$CHAIN" >"$bak/chain.rules" 2>/dev/null; then
+    {
+      printf '*filter\n:%s - [0:0]\n-F %s\n' "$CHAIN" "$CHAIN"
+      sed '/^-N /d' "$bak/chain.rules"
+      echo COMMIT
+    } >"$bak/restore.rules"
+  else
+    touch "$bak/chain.absent"
+  fi
+  [[ ! -f "$LIB/firewall.sh" ]] || cp -a "$LIB/firewall.sh" "$bak/firewall.sh"
+  [[ ! -f /etc/systemd/system/$FW_UNIT ]] || cp -a "/etc/systemd/system/$FW_UNIT" "$bak/firewall.service"
   install -d -m 755 "$LIB"
   {
     echo '#!/usr/bin/env bash'
     echo "# Сгенерировано torrent-guard.sh. Цепочка $CHAIN первой в OUTPUT."
     echo 'set -e'
-    echo "iptables -N $CHAIN 2>/dev/null || iptables -F $CHAIN"
-    rules_for "$CHAIN" | sed 's/^/iptables /'
+    # --noflush сохраняет чужие цепочки; собственную меняем одной транзакцией.
+    echo "iptables-restore --test --noflush <<'TORRENT_GUARD_RULES'"
+    printf '%s\n' "$rules"
+    echo TORRENT_GUARD_RULES
+    echo "iptables-restore --noflush <<'TORRENT_GUARD_RULES'"
+    printf '%s\n' "$rules"
+    echo TORRENT_GUARD_RULES
     echo "iptables -C OUTPUT -j $CHAIN 2>/dev/null || iptables -I OUTPUT 1 -j $CHAIN"
   } >"$LIB/firewall.sh"
   chmod 750 "$LIB/firewall.sh"
@@ -166,7 +231,7 @@ EOF
   systemctl daemon-reload
   systemctl enable $FW_UNIT >/dev/null 2>&1
   systemctl restart $FW_UNIT
-  echo "iptables: цепочка $CHAIN, правил DROP: $(live_drops)"
+  echo "iptables: цепочка $CHAIN, правил DROP: $(live_drops); backup $bak"
 }
 
 fw_chain_remove() {
@@ -247,8 +312,13 @@ fail() { printf '  FAIL  %-30s %s\n' "$1" "${2:-}"; FAILS=$((FAILS + 1)); }
 run_check() {
   log "torrent-guard check"
   local n; n=$(live_drops)
-  (( n >= ${#TORRENT_SIGNATURES[@]} )) && pass "файрвол (слой 3)" "$n правил DROP" \
-    || fail "файрвол (слой 3)" "правил DROP: $n — запустите install"
+  if (( n >= TORRENT_RULE_COUNT )); then
+    pass "файрвол (слой 3)" "$n правил DROP"
+  elif (( n == 0 && $(legacy_drops) >= 6 )); then
+    warn "файрвол (слой 3)" "legacy: старые сигнатуры, запустите install для обновления"
+  else
+    fail "файрвол (слой 3)" "правил DROP: $n — запустите install"
+  fi
   systemctl is-active --quiet $WATCH_UNIT && pass "агент (слой 2)" \
     || fail "агент (слой 2)" "$WATCH_UNIT не запущен"
   local al; al=$(find_access_log)
@@ -265,7 +335,9 @@ run_check() {
   (( FAILS == 0 ))
 }
 
+[[ "$MODE" == rules || "${EUID:-$(id -u)}" -eq 0 ]] || die "запускать от root"
 case "$MODE" in
+  rules) rules_for "$CHAIN" ;;
   install)
     if (( FIREWALL )); then
       log "слой 3: файрвол"

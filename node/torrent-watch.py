@@ -87,8 +87,8 @@ BRIDGE_RETRY = 180       # сколько ждать появления сесс
 DETAILS_TTL = 6 * 3600
 DETAILS_MAX = 300
 TARGETS_MAX = 300
-SIG_KIND = {"bt": "peer", "announce": "dht", "getpeers": "dht", "findnode": "dht",
-            "infohash": "tracker", "peerid": "tracker"}
+SIG_KIND = {"bt": "peer", "announce": "dht", "getpeers": "dht", "findnode": "dht", "ping": "dht",
+            "infohash": "tracker", "peerid": "tracker", "udpconnect": "tracker"}
 _HOST_RE = re.compile(rb"\r\nHost:\s*([A-Za-z0-9.\-]{1,100})", re.I)
 _HASH_Q_RE = re.compile(rb"[?&]info_hash=([^&\s]+)")
 
@@ -178,6 +178,9 @@ def parse_ip(data: bytes):
 def classify(sig: str, body: bytes) -> tuple[str, str, str]:
     """(kind, tracker, info_hash) по подписи и началу полезной нагрузки."""
     kind, tracker, ih = SIG_KIND.get(sig, "other"), "", b""
+    if sig == "udpconnect":
+        # BEP 15 connect содержит только magic/action/transaction_id, без info_hash и домена.
+        return kind, "", ""
     if kind == "peer":
         i = body.find(b"\x13BitTorrent protocol")
         if i >= 0:
