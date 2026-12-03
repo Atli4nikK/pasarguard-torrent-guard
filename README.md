@@ -329,3 +329,31 @@ docker run --rm --network none --cap-add NET_ADMIN torrent-guard-test
 не первые фрагменты, повторная установка и сохранность чужой цепочки. Отказ
 зависимостей не очищает уже работающую цепочку. Это не замена тесту полноценных
 игр и звонков на согласованном пилоте. Docker нужен только для этого теста.
+
+### Сравнение через Xray: без guard / с guard
+
+`tests/proxy_sandbox.py` прогоняет TCP, UDP, DNS, BT handshake, uTP SYN,
+DHT ping и UDP tracker connect через настоящий SOCKS → VLESS/TCP → Xray.
+Сначала проверяется штатное правило `bittorrent → TORRENT`, затем то же ядро
+с firewall torrent-guard. Обычный трафик проверяется до и после BT-пакетов.
+Назначение — контролируемый echo-сервер внутри контейнера. Firewall применяется
+только к UID тестового сервера, чтобы не блокировать тестовый клиент до Xray.
+При блокировке проверяются также журнал `TORRENT` или счётчик DROP и отсутствие
+пакета у echo-сервера: один timeout не засчитывается как успешная блокировка.
+
+Нужен исполняемый официальный Xray **26.11.9** на машине запуска Docker:
+
+```bash
+docker build -f tests/Dockerfile -t torrent-guard-test .
+docker run --rm --network none --cap-add NET_ADMIN \
+  -e TORRENT_GUARD_PROXY_SANDBOX=1 -v /absolute/path/to/xray:/xray:ro \
+  --entrypoint python torrent-guard-test tests/proxy_sandbox.py
+```
+
+Здесь DNS локальный. Для настоящего UDP DNS к `8.8.8.8` запустить отдельный
+одноразовый контейнер с `--network bridge` и добавить `--real-dns` после имени
+Python-скрипта. Host networking и production-конфиги использовать нельзя.
+Внешний DNS должен быть доступен из Docker; его timeout будет ошибкой контроля,
+а не подтверждением работы защиты. В тесте нет настоящей раздачи, ключей
+пользователей, Telegram-агента, TLS/REALITY/Hysteria2. Он проверяет перечисленные
+пакеты через VLESS/TCP и не доказывает равенство охвата с форком.
