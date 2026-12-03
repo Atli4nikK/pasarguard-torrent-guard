@@ -99,7 +99,7 @@ VPS отсутствующие зависимости нужно установ�
 Запустите **на самой ноде под root**:
 
 ```bash
-curl -fsSLo /tmp/torrent-guard-install.sh https://raw.githubusercontent.com/Atli4nikK/pasarguard-torrent-guard/master/install.sh && bash /tmp/torrent-guard-install.sh --node-only
+bash <(curl -fsSL https://raw.githubusercontent.com/Atli4nikK/pasarguard-torrent-guard/master/install.sh) --node-only
 ```
 
 Установятся firewall и агент только на этом сервере, затем запустится `check`.
