@@ -65,7 +65,7 @@ Prometheus и node exporter не обязательны.
 На машине запуска нужны `curl`, `python3`, `ssh`. Данные SpaceGuard не требуются.
 
 ```bash
-curl -fsSLo /tmp/torrent-guard-install.sh https://raw.githubusercontent.com/Atli4nikK/pasarguard-torrent-guard/master/install.sh && bash /tmp/torrent-guard-install.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/Atli4nikK/pasarguard-torrent-guard/master/install.sh)
 ```
 
 Установщик спросит адрес и администратора панели (пароль скрыт), SSH-адрес/порт
