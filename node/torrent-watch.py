@@ -27,6 +27,10 @@ Access-лог Xray ищется по шаблонам TORRENT_WATCH_GLOB (чер
   spaceguard_torrent_watch_up{node}                                1 — лог найден и читается
   spaceguard_torrent_detail_total{node,user,kind,tracker,info_hash}        что именно (user="-" —
   spaceguard_torrent_detail_last_seconds{node,user,kind,tracker,info_hash}  не определён); ≤ DETAILS_MAX рядов
+  spaceguard_torrent_target_total{node,user,kind,proto,dst,port,host}      куда: адрес назначения (dst),
+  spaceguard_torrent_target_last_seconds{node,user,kind,proto,dst,port,host}  порт и домен host, если он
+                                                                           известен (Host трекера или
+                                                                           домен из access-лога Xray); ≤ TARGETS_MAX рядов
 
 Куда идут алерты (можно оба способа сразу):
   - Prometheus: метрики выше читает ваш алертер (Alertmanager, свой бот);
@@ -42,6 +46,7 @@ Access-лог Xray ищется по шаблонам TORRENT_WATCH_GLOB (чер
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 import socket
@@ -72,10 +77,18 @@ TG_TOKEN = os.environ.get("TORRENT_WATCH_TG_TOKEN", "").strip()
 TG_CHAT = os.environ.get("TORRENT_WATCH_TG_CHAT", "").strip()
 TG_API = os.environ.get("TORRENT_WATCH_TG_API", "https://api.telegram.org").rstrip("/")
 TG_COOLDOWN = int(os.environ.get("TORRENT_WATCH_TG_COOLDOWN", "3600"))
+# RU-прокладка: DHT/трекер шифрованы до зарубежной ноды, там пакет виден как «служебный пользователь прокладки».
+# Агент прокладки берёт у Prometheus «цели» (dst:port) срабатываний этой ноды-выхода и ищет их в своём access-логе —
+# так находится настоящий клиент. Включается, когда заданы оба параметра (пишет scripts/ops/bridge.py).
+BRIDGE_PROM = os.environ.get("TORRENT_WATCH_BRIDGE_PROM", "").strip().rstrip("/")
+BRIDGE_USERS = frozenset(u.strip() for u in os.environ.get("TORRENT_WATCH_BRIDGE_USERS", "").split(",") if u.strip())
+BRIDGE_EVERY = int(os.environ.get("TORRENT_WATCH_BRIDGE_EVERY", "20"))
+BRIDGE_RETRY = 180       # сколько ждать появления сессии в access-логе, прежде чем считать срабатывание неопознанным
 DETAILS_TTL = 6 * 3600
 DETAILS_MAX = 300
-SIG_KIND = {"bt": "peer", "announce": "dht", "getpeers": "dht", "findnode": "dht",
-            "infohash": "tracker", "peerid": "tracker"}
+TARGETS_MAX = 300
+SIG_KIND = {"bt": "peer", "announce": "dht", "getpeers": "dht", "findnode": "dht", "ping": "dht",
+            "infohash": "tracker", "peerid": "tracker", "udpconnect": "tracker"}
 _HOST_RE = re.compile(rb"\r\nHost:\s*([A-Za-z0-9.\-]{1,100})", re.I)
 _HASH_Q_RE = re.compile(rb"[?&]info_hash=([^&\s]+)")
 
@@ -111,6 +124,16 @@ def parse_accept(line: str):
         return None
     client, proto, dst, port, inbound, outbound, user = m.groups()
     return client.strip("[]"), proto, dst.strip("[]"), port, inbound, outbound, user or "-"
+
+
+def is_ip(value: str) -> bool:
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(fam, value)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def parse_line(line: str):
@@ -155,6 +178,9 @@ def parse_ip(data: bytes):
 def classify(sig: str, body: bytes) -> tuple[str, str, str]:
     """(kind, tracker, info_hash) по подписи и началу полезной нагрузки."""
     kind, tracker, ih = SIG_KIND.get(sig, "other"), "", b""
+    if sig == "udpconnect":
+        # BEP 15 connect содержит только magic/action/transaction_id, без info_hash и домена.
+        return kind, "", ""
     if kind == "peer":
         i = body.find(b"\x13BitTorrent protocol")
         if i >= 0:
@@ -241,9 +267,9 @@ def _esc(value: str) -> str:
 
 
 def render(node: str, series: dict, up: bool, unattributed: dict | None = None,
-           details: dict | None = None) -> str:
+           details: dict | None = None, targets: dict | None = None) -> str:
     n = _esc(node)
-    out = ["# HELP spaceguard_torrent_events_total Torrent hits attributed to a user (via=xray|ufw).",
+    out = ["# HELP spaceguard_torrent_events_total Torrent hits attributed to a user (via=xray|ufw|bridge).",
            "# TYPE spaceguard_torrent_events_total counter"]
     last = ["# HELP spaceguard_torrent_last_event_seconds Unix time of the last torrent hit.",
             "# TYPE spaceguard_torrent_last_event_seconds gauge"]
@@ -267,6 +293,15 @@ def render(node: str, series: dict, up: bool, unattributed: dict | None = None,
         out.append(f"spaceguard_torrent_detail_total{{{labels}}} {count}")
         dlast.append(f"spaceguard_torrent_detail_last_seconds{{{labels}}} {int(ts)}")
     out += dlast
+    out += ["# HELP spaceguard_torrent_target_total Torrent hits by destination (dst, port, domain if known).",
+            "# TYPE spaceguard_torrent_target_total counter"]
+    tlast = ["# TYPE spaceguard_torrent_target_last_seconds gauge"]
+    for (user, kind, proto, dst, port, host), (count, ts) in sorted((targets or {}).items()):
+        labels = (f'node="{n}",user="{_esc(user)}",kind="{_esc(kind)}",proto="{_esc(proto)}",'
+                  f'dst="{_esc(dst)}",port="{_esc(port)}",host="{_esc(host)}"')
+        out.append(f"spaceguard_torrent_target_total{{{labels}}} {count}")
+        tlast.append(f"spaceguard_torrent_target_last_seconds{{{labels}}} {int(ts)}")
+    out += tlast
     out += ["# TYPE spaceguard_torrent_watch_up gauge",
             f'spaceguard_torrent_watch_up{{node="{n}"}} {1 if up else 0}']
     return "\n".join(out) + "\n"
@@ -346,6 +381,9 @@ class Watch:
         self.pending: list[tuple] = []                       # (key, sig, ts, detail)
         self.unattributed: dict[str, int] = {}
         self.details: OrderedDict[tuple, list] = OrderedDict()  # (user, kind, tracker, hash) -> [n, ts]
+        self.targets: OrderedDict[tuple, list] = OrderedDict()  # (user, kind, proto, dst, port, host) -> [n, ts]
+        self.bridge_seen: dict[tuple, int] = {}                 # (node, kind, proto, dst, port) -> последний total выхода
+        self.bridge_pending: list[tuple] = []                   # (key, n, last_ts) — ждут сессию в access-логе
 
     def hit(self, user, inbound, ip, via, now):
         item = self.series.setdefault((user, inbound, ip, via), [0, now])
@@ -361,6 +399,15 @@ class Watch:
         while len(self.details) > DETAILS_MAX:
             self.details.popitem(last=False)
 
+    def target(self, user, kind, proto, dst, port, host, now):
+        key = (user, kind, proto, dst, str(port), host)
+        item = self.targets.setdefault(key, [0, now])
+        item[0] += 1
+        item[1] = now
+        self.targets.move_to_end(key)
+        while len(self.targets) > TARGETS_MAX:
+            self.targets.popitem(last=False)
+
     def access_line(self, line: str, now: float) -> None:
         a = parse_accept(line)
         if not a:
@@ -369,6 +416,7 @@ class Watch:
         if outbound == TAG:
             self.hit(user, inbound, client, "xray", now)
             self.detail(user, ("peer", "", ""), now)
+            self.target(user, "peer", proto, dst, port, "" if is_ip(dst) else dst, now)
             return
         key = f"{proto}|{dst}|{port}"
         self.index[key] = (user, inbound, client, now)
@@ -388,12 +436,52 @@ class Watch:
                 user, inbound, client, _ = found
                 self.hit(user, inbound, client, "ufw", now)
                 self.detail(user, detail, now)
+                self.target(user, detail[0], *self._split(key), detail[1] if len(detail) > 1 else "", now)
             elif now - ts < PENDING_TTL:
                 keep.append((key, sig, ts, detail))
             else:
                 self.unattributed[sig] = self.unattributed.get(sig, 0) + 1
                 self.detail("-", detail, now)
+                self.target("-", detail[0], *self._split(key), detail[1] if len(detail) > 1 else "", now)
         self.pending = keep
+
+    def bridge_events(self, rows: list[tuple], now: float) -> None:
+        """Срабатывания зарубежной ноды → настоящий клиент по access-логу прокладки.
+
+        rows: (node, kind, proto, dst, port, total, last_ts) по рядам spaceguard_torrent_target_* служебного
+        пользователя прокладки (и «-» — Hysteria2 без email). Новые срабатывания = прирост total."""
+        for node, kind, proto, dst, port, total, last in rows:
+            key = (node, kind, proto, dst, port)
+            prev = self.bridge_seen.get(key)
+            if prev is None:
+                prev = total if now - last > BRIDGE_RETRY else 0  # старьё на старте не засчитываем
+            self.bridge_seen[key] = total
+            if total > prev:
+                self.bridge_pending.append((key, total - prev, last))
+        keep = []
+        for key, n, last in self.bridge_pending:
+            _, kind, proto, dst, port = key
+            found = self.index.get(f"{proto}|{dst}|{port}")
+            if found:
+                user, inbound, client, _ = found
+                for _ in range(n):
+                    self.hit(user, inbound, client, "bridge", now)
+                    self.detail(user, (kind, "", ""), now)
+                    self.target(user, kind, proto, dst, port, "", now)
+            elif now - last < BRIDGE_RETRY:
+                keep.append((key, n, last))
+            else:
+                self.unattributed["bridge"] = self.unattributed.get("bridge", 0) + n
+        self.bridge_pending = keep
+        while len(self.bridge_seen) > TARGETS_MAX * 4:
+            self.bridge_seen.pop(next(iter(self.bridge_seen)))
+
+    @staticmethod
+    def _split(key: str) -> tuple[str, str, str]:
+        """"proto|dst|port" → (proto, dst, port); dst может содержать «|» только теоретически."""
+        proto, rest = key.split("|", 1)
+        dst, port = rest.rsplit("|", 1)
+        return proto, dst, port
 
     def expire(self, now: float) -> None:
         while self.index:
@@ -405,6 +493,8 @@ class Watch:
             del self.series[key]
         for key in [k for k, (_, ts) in self.details.items() if now - ts > DETAILS_TTL]:
             del self.details[key]
+        for key in [k for k, (_, ts) in self.targets.items() if now - ts > DETAILS_TTL]:
+            del self.targets[key]
 
 
 # ------------------------------------------------------------------ Telegram (необязательно)
@@ -492,6 +582,26 @@ def send_tg(text: str) -> None:
         print(f"telegram send failed: {type(exc).__name__}", flush=True)
 
 
+def fetch_bridge_rows(own_node: str) -> list[tuple]:
+    """Ряды spaceguard_torrent_target_* зарубежных нод для служебного пользователя прокладки из Prometheus."""
+    users = "|".join(sorted(BRIDGE_USERS | {"-"}))  # «-»: Hysteria2 без email
+    def query(metric: str) -> dict:
+        q = urllib.parse.quote(f'{metric}{{user=~"{users}"}}')
+        with urllib.request.urlopen(f"{BRIDGE_PROM}/api/v1/query?query={q}", timeout=8) as r:
+            data = json.load(r)
+        out = {}
+        for s in data.get("data", {}).get("result", []):
+            m = s["metric"]
+            node = m.get("node") or m.get("node_name") or ""
+            if not node or node == own_node:
+                continue
+            k = (node, m.get("kind", ""), m.get("proto", ""), m.get("dst", ""), m.get("port", ""))
+            out[k] = out.get(k, 0) + float(s["value"][1])
+        return out
+    totals, lasts = query("spaceguard_torrent_target_total"), query("spaceguard_torrent_target_last_seconds")
+    return [k + (int(totals[k]), lasts.get(k, 0.0)) for k in totals if lasts.get(k)]
+
+
 def main() -> None:
     w = Watch()
     follower: Follower | None = None
@@ -508,6 +618,7 @@ def main() -> None:
     notifier = Notifier() if TG_TOKEN and TG_CHAT else None
     last_flush = 0.0
     last_find = 0.0
+    last_bridge = 0.0
     while True:
         now = time.time()
         if follower is None and now - last_find >= FIND_EVERY:
@@ -536,10 +647,16 @@ def main() -> None:
             for sig, proto, dst, port, *detail in nflog.packets():
                 w.drop(sig, proto, dst, port, now, tuple(detail))
         w.resolve(now)
+        if BRIDGE_PROM and BRIDGE_USERS and now - last_bridge >= BRIDGE_EVERY:
+            last_bridge = now
+            try:
+                w.bridge_events(fetch_bridge_rows(node), now)
+            except (OSError, ValueError, KeyError) as exc:  # Prometheus недоступен — повторим через BRIDGE_EVERY
+                print(f"bridge: prometheus query failed: {type(exc).__name__}", flush=True)
         if now - last_flush >= FLUSH_EVERY:
             w.expire(now)
             try:
-                write_atomic(OUT, render(node, w.series, follower is not None, w.unattributed, w.details))
+                write_atomic(OUT, render(node, w.series, follower is not None, w.unattributed, w.details, w.targets))
             except OSError:
                 pass
             if notifier is not None:

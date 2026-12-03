@@ -1,7 +1,8 @@
 # torrent-guard — защита нод PasarGuard от торрентов
 
-Режет BitTorrent на VPN-нодах и сообщает админу, **кто** из пользователей качал,
-**на какой ноде** и **что именно** (DHT, трекер, info_hash торрента).
+Блокирует распознанный BitTorrent на VPN-нодах и сообщает админу о признаках
+торрент-активности: **на какой ноде**, **что обнаружено** (DHT, трекер, info_hash)
+и **какой пользователь**, если его удалось определить по access-логу.
 
 Работает с официальной [PasarGuard](https://github.com/PasarGuard) без патчей.
 Зависимости: Python 3.8+ (только стандартная библиотека), iptables. Docker,
@@ -46,6 +47,9 @@ Prometheus и node exporter не обязательны.
 - Машина, с которой ставится слой 1: Python 3.8+ и доступ к адресу панели (подойдёт сама панель).
 - Каждая нода: официальная `pg-node`, доступ root, Debian/Ubuntu, `python3` и `iptables`
   (на Debian/Ubuntu обычно уже стоят), `git` или возможность скопировать папку через `scp`.
+- Для расширенных правил нужны kernel matches `string`, `u32`, `comment`, `hashlimit`
+  и target `NFLOG`. Перед применением выполняется `iptables-restore --test`.
+  Если `xt_u32` отсутствует, установка останавливается до изменения правил.
 - Для алертов в Telegram: бот и chat id.
   - Токен — у [@BotFather](https://t.me/BotFather), команда `/newbot`.
   - Chat id — напишите боту любое сообщение и откройте
@@ -54,7 +58,51 @@ Prometheus и node exporter не обязательны.
 
 ## Установка
 
+### Одной командой
+
+Запустите с Linux/macOS, откуда доступны HTTPS панели и root SSH всех выбранных
+нод (Debian/Ubuntu, Docker с host networking, systemd, Python 3 и iptables).
+На машине запуска нужны `curl`, `python3`, `ssh`. Данные SpaceGuard не требуются.
+
+```bash
+curl -fsSLo /tmp/torrent-guard-install.sh https://raw.githubusercontent.com/Atli4nikK/pasarguard-torrent-guard/master/install.sh && bash /tmp/torrent-guard-install.sh
+```
+
+Установщик спросит адрес и администратора панели (пароль скрыт), SSH-адрес/порт
+каждой ноды, покажет изменения и запросит подтверждение. По умолчанию выбираются
+все core с активными нодами; только конкретный core: добавьте `--core 1` к команде
+`bash`. Допускается несколько `--core`. Проверка SSH host key сохраняется;
+ключи и пароли SSH использует штатный клиент. SSH-сервер сверяется с API_KEY ноды.
+
+Сначала проверяются все выбранные ноды и поддержка kernel matches. Затем ставятся
+firewall/агенты на все ноды каждого core, сохраняется backup core и применяется
+routing/sniffing/access-log. Существующий абсолютный путь access-лога сохраняется;
+если журнала нет, используется `/tmp/xray-access.log` внутри контейнера. Агент
+получает явный путь к этому журналу. Проверяются связь нод и свежие метрики чтения.
+
+Изменение sniffing/log вызывает короткий перезапуск Xray. Отключённые ноды
+пропускаются; если активная нода core недоступна, установка останавливается.
+При сбое после изменения core установщик пробует восстановить изменённые core.
+Установленные firewall/агенты при этом остаются: установка может быть частичной,
+это не общий транзакционный откат всех серверов. Повторный запуск допустим.
+Backup core и приватные журналы ошибок — `./torrent-guard-backups/` на машине
+запуска, backup firewall — на нодах. Ручной откат core — через `--restore`
+панельного скрипта, как ниже. Telegram настраивается дополнительно в
+`/etc/torrent-guard/watch.env`; без него остаются блокировка и метрики.
+
+Новые ноды устанавливаются повторным запуском того же установщика. На чистом
+VPS отсутствующие зависимости нужно установить заранее. Установщик не патчит
+панель/Node/Xray и не меняет версию ядра.
+
+### Отдельные шаги вручную
+
 Порядок: сначала шаг 1 (один раз на панель), потом шаг 2 на каждой ноде.
+
+Безопасный просмотр правил, без root и без применения:
+
+```bash
+bash node/torrent-guard.sh rules
+```
 
 ```bash
 git clone https://github.com/Atli4nikK/pasarguard-torrent-guard.git
@@ -128,6 +176,32 @@ bash torrent-guard.sh check       # PASS/WARN/FAIL по каждому слою
 bash torrent-guard.sh uninstall   # убирает правила и агент; backup остаются
 ```
 
+## Remnawave
+
+Firewall и агент не зависят от API PasarGuard. Их можно использовать на Remnawave
+с Xray и `network_mode: host`, как в [официальной инструкции Node](https://docs.rw/install/remnawave-node/).
+Однако полный сценарий на живом Remnawave пока не проверен: это ручное подключение,
+а не готовая интеграция панели.
+
+- `panel/torrent_guard_core.py` работает только с PasarGuard. В Remnawave правила
+  blackhole/routing для `protocol: ["bittorrent"]`, sniffing и access-log надо
+  добавить в Config Profile средствами Remnawave, сохранив собственные правила.
+- Установить слой ноды обычной командой `node/torrent-guard.sh install --node ИМЯ`.
+  Для журнала по примеру Remnawave указать в `/etc/torrent-guard/watch.env`:
+  `TORRENT_WATCH_GLOB=/var/log/remnanode/access.log`, затем перезапустить только
+  `torrent-guard-watch`. Каталог лога должен быть доступен на хосте через bind mount.
+  Сохранить настроенную ротацию; проверить метрики и распознавание email
+  пользователя в настоящем access-логе. Shell-команда `check` пока ищет лог в
+  стандартных каталогах PasarGuard и для своего пути может выдать WARN;
+  фактическое чтение проверять по свежей метрике `spaceguard_torrent_watch_up = 1`.
+- Для IPv4 используется OUTPUT на хосте. Docker bridge, удалённый egress и IPv6
+  этим вариантом не покрыты. Автоматического изменения Remnawave API здесь нет.
+
+Модуль не расширяет обработчик `protocol: ["bittorrent"]` в Xray. Дополнительные
+DHT/UDP-tracker проверки выполняет firewall; атрибуция пользователя зависит от
+access-лога. Это отличается от патча ядра и не гарантирует блокировку любого
+зашифрованного или замаскированного BitTorrent-трафика.
+
 ## Пример алерта
 
 ```
@@ -152,6 +226,7 @@ IP: 203.0.113.7
 | `spaceguard_torrent_events_total{node,user,inbound,ip,via}` | срабатывания по пользователю (`via=xray\|ufw`) |
 | `spaceguard_torrent_last_event_seconds{...}` | время последнего срабатывания |
 | `spaceguard_torrent_detail_total{node,user,kind,tracker,info_hash}` | что именно (`kind=dht\|tracker\|peer`) |
+| `spaceguard_torrent_target_total{node,user,kind,proto,dst,port,host}` | куда шёл трафик: адрес назначения, порт и домен `host` (Host трекера или домен из access-лога Xray), если известен |
 | `spaceguard_torrent_unattributed_total{node,sig}` | дропы, для которых пользователь не найден |
 | `spaceguard_torrent_watch_up{node}` | 1 — агент читает access-лог |
 
@@ -160,9 +235,67 @@ IP: 203.0.113.7
 
 ## Что не ловится
 
-- Полностью шифрованный BitTorrent (MSE/PE). Но DHT и анонсы трекерам обычно открыты,
-  без них клиент не находит пиров.
+- Полностью шифрованный peer-трафик BitTorrent (MSE/PE), в том числе с заранее
+  известными пирами. Блокировка DHT и трекеров не гарантирует остановку любой загрузки.
 - HTTPS-трекеры на слое 3: TLS скрывает содержимое. Их режет слой 1 по домену.
 - UDP-сессии Hysteria2 Xray часто не пишет в access-лог. Такие дропы попадают в
   `unattributed`: торрент заблокирован, но пользователь не определён.
 - Только IPv4 на слое 3.
+
+## Расширенные правила (2026-12-03)
+
+Восемь проверок, перед каждым DROP — ограниченный NFLOG:
+
+- BitTorrent TCP: бинарный префикс `0x13` + `BitTorrent protocol`, а не эти слова
+  в произвольной странице.
+- DHT UDP: `ping`, `find_node`, `get_peers`, `announce_peer`. Проверяются начало
+  словаря в UDP payload, bencode-поля query/type/id/transaction и обязательные
+  маркеры аргументов метода. Это сигнатурная проверка, не полный bencode-parser.
+- HTTP-трекеры: прежние сигнатуры `info_hash=` и `peer_id=`, теперь только TCP.
+  Эта эвристика может совпасть с другим plaintext HTTP-запросом; она не доказывает
+  скачивание. TLS она не расшифровывает.
+- UDP-трекер [BEP 15](https://www.bittorrent.org/beps/bep_0015.html): connect-запрос
+  с полным 16-байтовым заголовком, фиксированным protocol_id и action=0 в начале
+  payload. Смещение учитывает IPv4 options. Не первые IP-фрагменты исключены.
+  Announce/scrape с кешированным connection_id не блокируются по одним числовым
+  полям: такие совпадения ненадёжны для обычного UDP. При connect нет info_hash
+  и домена трекера — агент их не выдумывает.
+
+Правило `protocol: ["bittorrent"]` в конфиге Xray не расширяется: новые проверки
+работают отдельно в firewall. DHT-пакеты и обращения к трекеру — признаки протокола,
+а не доказательство скачивания файла; автоматических банов модуль не вводит.
+
+Повторная установка без ufw заменяет только `TORRENT_GUARD` через
+`iptables-restore --noflush` и не очищает чужие цепочки. Перед изменением сохраняются
+собственная цепочка/скрипт/unit в `/root/torrent-guard-backups/firewall.*`.
+Для отката существующей цепочки: вернуть сохранённые скрипт/unit и применить
+`iptables-restore --noflush < restore.rules`; исходный OUTPUT jump остаётся прежним.
+Если `chain.absent` указывает на первую установку — удалить только добавленный
+jump OUTPUT и собственную цепочку, как делает `uninstall`.
+Для ufw остаётся адресный backup `before.rules` и восстановление с `ufw reload`.
+
+Старый профиль из шести сигнатур отображается в `check` как WARN `legacy`,
+частично применённый новый — как FAIL. Это позволяет проверить ноду до обновления.
+
+## Проверки разработки
+
+Unit-тесты основного проекта:
+
+```bash
+python -m pytest -q tests/test_torrent_firewall.py tests/test_modules_torrent_guard.py tests/test_torrent_alert.py
+```
+
+Проверка настоящего iptables пакетами — только в отдельном контейнере:
+
+```bash
+docker build -f modules/torrent-guard/tests/Dockerfile -t torrent-guard-test modules/torrent-guard
+docker run --rm --network none --cap-add NET_ADMIN torrent-guard-test
+```
+
+Сценарий отказывается запускаться вне контейнера с единственным интерфейсом `lo`.
+Он не запускает агент/алерты, не использует настройки реальных нод. Проверены
+39 случаев: connect с IPv4 options, DHT с разным порядком полей, HTTP/BitTorrent,
+обрезанные/неподходящие заголовки, STUN/TURN/DTLS/RTP/QUIC/DNS-подобные пакеты,
+не первые фрагменты, повторная установка и сохранность чужой цепочки. Отказ
+зависимостей не очищает уже работающую цепочку. Это не замена тесту полноценных
+игр и звонков на согласованном пилоте. Docker нужен только для этого теста.
