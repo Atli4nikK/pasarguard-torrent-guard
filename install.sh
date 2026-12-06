@@ -36,7 +36,7 @@ url = 'https://github.com/Atli4nikK/pasarguard-torrent-guard/archive/refs/heads/
 with urllib.request.urlopen(url, timeout=60) as response:
     archive = zipfile.ZipFile(io.BytesIO(response.read()))
 prefix = 'pasarguard-torrent-guard-master/'
-for name in ('install.py', 'panel/torrent_guard_core.py', 'node/torrent-guard.sh',
+for name in ('install.py', 'LICENSE', 'README.md', 'panel/torrent_guard_core.py', 'node/torrent-guard.sh',
              'node/torrent-watch.py', 'node/watch.env.example'):
     target = root / name
     target.parent.mkdir(parents=True, exist_ok=True)
